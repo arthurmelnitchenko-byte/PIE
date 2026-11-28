@@ -1,12 +1,13 @@
 # Space Systems Architecture & Criticality Manager
 
 A command-line interface (CLI) tool built with Python and SQLite to model, manage, and analyze multi-level Bills of Materials (BOM) and dependency trees for space systems.
-
+Wikipedia BOM : https://en.wikipedia.org/wiki/Bill_of_materials
 ---
 
 ## Data Model Architecture
 
 The hierarchy of a space system is not a strict tree, but a **Directed Acyclic Graph (DAG)**: a single sub-system or primary resource can be shared across multiple root systems (*cross-cutting trees*).
+Wikipedia DAG : https://en.wikipedia.org/wiki/Directed_acyclic_graph
 
 The SQLite database (`space_systems.db`) relies on two tables:
 
