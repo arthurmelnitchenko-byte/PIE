@@ -1,74 +1,69 @@
 import sqlite3
-from typing import Optional
-
-DB_PATH = "space_systems.db"
+from typing import Any, Optional
+from schema_config import (
+    DB_PATH,
+    COMPONENT_SCHEMA,
+    compute_derived_for_type,
+    format_inline_attributes,
+)
 
 
 # =====================================================================
-# 1. CONNECTIONS & DERIVED METRIC CALCULATION
+# 1. CONNECTIONS & DYNAMIC DERIVED METRIC MAINTENANCE
 # =====================================================================
 
 def get_readonly_connection() -> sqlite3.Connection:
-    """Opens a SQLite connection in strict read-only query mode for analysis."""
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA query_only = ON;")
     return conn
 
 
 def get_write_connection() -> sqlite3.Connection:
-    """Opens a standard SQLite connection solely for derived metric maintenance."""
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
-def compute_criticality(risk: Optional[int], impact: Optional[int]) -> Optional[int]:
+def update_derived_metrics(only_missing: bool = False) -> int:
     """
-    Centralized criticality formula (derived analysis indicator).
-    Modify this single function if the evaluation formula changes.
+    Dynamically recalculates all derived metrics (e.g., criticality) declared in
+    COMPONENT_SCHEMA across all component types.
     """
-    if risk is None or impact is None:
-        return None
-    return risk * impact
-
-
-def update_criticality(only_missing: bool = False) -> int:
-    """
-    On-demand maintenance function to compute/update the derived 'criticality'
-    column for primary resources in the database.
-
-    Args:
-        only_missing: True -> only updates resources where criticality IS NULL.
-                      False -> recalculates all resources (e.g., after a formula change).
-    Returns:
-        Number of updated resource records.
-    """
+    updated_count = 0
     with get_write_connection() as conn:
         cursor = conn.cursor()
 
-        # Ensure the column exists even if the DB was created before criticality was introduced
-        cursor.execute("PRAGMA table_info(component)")
-        existing_cols = [col[1] for col in cursor.fetchall()]
-        if "criticality" not in existing_cols:
-            cursor.execute("ALTER TABLE component ADD COLUMN criticality INTEGER")
+        for comp_type, cfg in COMPONENT_SCHEMA.items():
+            derived_defs = cfg.get("derived_metrics", {})
+            if not derived_defs:
+                continue
 
-        query = "SELECT id, risk, impact FROM component WHERE component_type = 'resource'"
-        if only_missing:
-            query += " AND criticality IS NULL"
+            # Ensure derived columns exist in DB
+            cursor.execute("PRAGMA table_info(component)")
+            existing_cols = {col[1] for col in cursor.fetchall()}
+            for metric_name, meta in derived_defs.items():
+                if metric_name not in existing_cols:
+                    cursor.execute(f"ALTER TABLE component ADD COLUMN {metric_name} {meta['sql_type']}")
 
-        cursor.execute(query)
-        resources = cursor.fetchall()
+            cursor.execute("SELECT * FROM component WHERE component_type = ?", (comp_type,))
+            rows = cursor.fetchall()
+            col_names = [desc[0] for desc in cursor.description]
 
-        for res_id, risk, impact in resources:
-            new_crit = compute_criticality(risk, impact)
-            cursor.execute(
-                "UPDATE component SET criticality = ? WHERE id = ?",
-                (new_crit, res_id),
-            )
+            for r in rows:
+                row_dict = dict(zip(col_names, r))
+                if only_missing and all(row_dict.get(m) is not None for m in derived_defs):
+                    continue
+
+                new_metrics = compute_derived_for_type(comp_type, row_dict)
+                set_clause = ", ".join(f"{m} = ?" for m in new_metrics.keys())
+                values = list(new_metrics.values()) + [row_dict["id"]]
+                cursor.execute(f"UPDATE component SET {set_clause} WHERE id = ?", values)
+                updated_count += 1
+
         conn.commit()
 
-    print(f"\nSuccess: Criticality updated for {len(resources)} resource(s).")
-    return len(resources)
+    print(f"\nSuccess: Derived metrics updated for {updated_count} component(s).")
+    return updated_count
 
 
 # =====================================================================
@@ -79,24 +74,16 @@ def format_qty(quantity: Optional[int]) -> str:
     return f"{quantity}x" if quantity is not None else "[u]x"
 
 
-def format_node_label(
-    code: str,
-    name: str,
-    c_type: str,
-    risk: Optional[int],
-    impact: Optional[int],
-    criticality: Optional[int],
-) -> str:
-    if c_type == "resource":
-        crit_str = str(criticality) if criticality is not None else "?"
-        return f"[{code}] {name} (R:{risk}/5, I:{impact}/5, C:{crit_str})"
-    if c_type == "system":
-        return f"[{code}] {name} [SYSTEM]"
-    return f"[{code}] {name}"
+def format_node_label(row_dict: dict[str, Any]) -> str:
+    code = row_dict["code_name"]
+    name = row_dict["name"]
+    c_type = row_dict["component_type"]
+    attrs_str = format_inline_attributes(c_type, row_dict)
+    type_tag = " [SYSTEM]" if c_type == "system" else ""
+    return f"[{code}] {name}{type_tag}{attrs_str}"
 
 
 def prompt_menu(prompt_text: str, options: list[str]) -> int:
-    """Displays a numbered menu and returns the 0-based index of the chosen option."""
     print(f"\n{prompt_text}")
     for idx, option in enumerate(options, start=1):
         print(f"  [{idx}] {option}")
@@ -110,57 +97,60 @@ def prompt_menu(prompt_text: str, options: list[str]) -> int:
         print(f"Invalid choice. Enter a number between 1 and {len(options)}.")
 
 
+def fetch_component_dict(cursor: sqlite3.Cursor, comp_id: int) -> Optional[dict[str, Any]]:
+    cursor.execute("SELECT * FROM component WHERE id = ?", (comp_id,))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    col_names = [desc[0] for desc in cursor.description]
+    return dict(zip(col_names, row))
+
+
 def select_component(
     cursor: sqlite3.Cursor, prompt_text: str, allowed_types: Optional[list[str]] = None
-) -> Optional[tuple]:
-    """Lists components (optionally filtered by type) and returns the selected row."""
+) -> Optional[dict[str, Any]]:
     if allowed_types:
         placeholders = ",".join("?" for _ in allowed_types)
         cursor.execute(
-            f"""
-            SELECT id, code_name, name, component_type, risk, impact, criticality
-            FROM component
-            WHERE component_type IN ({placeholders})
-            ORDER BY component_type, id
-            """,
+            f"SELECT * FROM component WHERE component_type IN ({placeholders}) ORDER BY component_type, id",
             allowed_types,
         )
     else:
-        cursor.execute(
-            """
-            SELECT id, code_name, name, component_type, risk, impact, criticality
-            FROM component
-            ORDER BY component_type, id
-            """
-        )
+        cursor.execute("SELECT * FROM component ORDER BY component_type, id")
 
-    components = cursor.fetchall()
-    if not components:
+    rows = cursor.fetchall()
+    if not rows:
         print("No matching components found in the database.")
         return None
 
-    labels = [f"[{c[1]}] {c[2]} ({c[3]})" for c in components] + ["Cancel"]
+    col_names = [desc[0] for desc in cursor.description]
+    records = [dict(zip(col_names, r)) for r in rows]
+
+    labels = [f"[{r['code_name']}] {r['name']} ({r['component_type']})" for r in records] + ["Cancel"]
     idx = prompt_menu(prompt_text, labels)
-    if idx == len(components):
+    if idx == len(records):
         return None
-    return components[idx]
+    return records[idx]
 
 
 # =====================================================================
-# 3. ANALYSIS QUERIES
+# 3. ANALYSIS QUERIES (SCHEMA-DRIVEN)
 # =====================================================================
 
 def show_direct_relations(cursor: sqlite3.Cursor) -> None:
-    """Displays immediate parents and immediate children of a selected component."""
     comp = select_component(cursor, "Select a component to inspect its direct neighbors:")
     if not comp:
         return
 
-    comp_id, code, name, c_type, risk, impact, crit = comp
+    comp_id = comp["id"]
+    code = comp["code_name"]
+    name = comp["name"]
+    c_type = comp["component_type"]
+
     print(f"\n=== Direct Relations for [{code}] {name} ({c_type}) ===")
-    if c_type == "resource":
-        crit_str = str(crit) if crit is not None else "Not calculated"
-        print(f"Attributes -> Risk: {risk}/5 | Impact: {impact}/5 | Criticality: {crit_str}")
+    attrs_inline = format_inline_attributes(c_type, comp).strip(" ()")
+    if attrs_inline:
+        print(f"Attributes -> {attrs_inline}")
 
     cursor.execute(
         """
@@ -201,7 +191,7 @@ def show_direct_relations(cursor: sqlite3.Cursor) -> None:
 
 
 def show_all_linked_resources(cursor: sqlite3.Cursor) -> None:
-    """Recursively aggregates all primary resources required by a system or sub-system."""
+    """Recursively aggregates all primary resources and dynamically renders all resource columns."""
     comp = select_component(
         cursor,
         "Select a system or sub-system to list all underlying resources:",
@@ -210,10 +200,17 @@ def show_all_linked_resources(cursor: sqlite3.Cursor) -> None:
     if not comp:
         return
 
-    comp_id, code, name, _, _, _, _ = comp
+    comp_id, code, name = comp["id"], comp["code_name"], comp["name"]
+
+    # Dynamically determine all columns configured for 'resource'
+    res_cfg = COMPONENT_SCHEMA.get("resource", {})
+    dynamic_cols = list(res_cfg.get("attributes", {}).keys()) + list(res_cfg.get("derived_metrics", {}).keys())
+    select_dyn_sql = ", ".join(f"comp.{c}" for c in dynamic_cols)
+    select_clause = f", {select_dyn_sql}" if select_dyn_sql else ""
+    order_col = "comp.criticality DESC" if "criticality" in dynamic_cols else "comp.code_name"
 
     cursor.execute(
-        """
+        f"""
         WITH RECURSIVE tree(enfant_id, total_qty) AS (
             SELECT enfant_id, quantity
             FROM composition
@@ -231,42 +228,51 @@ def show_all_linked_resources(cursor: sqlite3.Cursor) -> None:
         )
         SELECT comp.code_name,
                comp.name,
-               comp.risk,
-               comp.impact,
-               comp.criticality,
                COALESCE(SUM(t.total_qty), 0) AS known_qty,
                SUM(CASE WHEN t.total_qty IS NULL THEN 1 ELSE 0 END) AS unknown_branches
+               {select_clause}
         FROM tree t
         JOIN component comp ON t.enfant_id = comp.id
         WHERE comp.component_type = 'resource'
-        GROUP BY comp.id, comp.code_name, comp.name, comp.risk, comp.impact, comp.criticality
-        ORDER BY comp.criticality DESC, comp.impact DESC, comp.code_name
+        GROUP BY comp.id
+        ORDER BY {order_col}, comp.code_name
         """,
         (comp_id,),
     )
-    resources = cursor.fetchall()
+    rows = cursor.fetchall()
 
     print(f"\n=== Total Primary Resources Required for [{code}] {name} ===")
-    if not resources:
+    if not rows:
         print("  No primary resources linked yet.")
         return
 
-    print(f"{'Code':<6} | {'Resource Name':<26} | {'Total Qty':<11} | {'Risk':<4} | {'Impact':<6} | {'Crit.':<5}")
-    print("-" * 74)
-    for r_code, r_name, r_risk, r_impact, r_crit, known_qty, unknown_branches in resources:
+    # Dynamic table header
+    dyn_headers = [c.capitalize() for c in dynamic_cols]
+    header_line = f"{'Code':<6} | {'Resource Name':<26} | {'Total Qty':<11}"
+    if dyn_headers:
+        header_line += " | " + " | ".join(f"{h:<8}" for h in dyn_headers)
+    print(header_line)
+    print("-" * len(header_line))
+
+    for r in rows:
+        r_code, r_name, known_qty, unknown_branches = r[0], r[1], r[2], r[3]
+        dyn_vals = r[4:]
+
         if unknown_branches == 0:
             qty_str = f"{known_qty}x"
         elif known_qty == 0:
             qty_str = "[u]"
         else:
             qty_str = f"{known_qty}x + [u]"
-        crit_str = str(r_crit) if r_crit is not None else "-"
-        print(f"{r_code:<6} | {r_name:<26} | {qty_str:<11} | {r_risk:<4} | {r_impact:<6} | {crit_str:<5}")
-    print("=" * 74)
+
+        line = f"{r_code:<6} | {r_name:<26} | {qty_str:<11}"
+        if dyn_vals:
+            line += " | " + " | ".join(f"{(str(v) if v is not None else '-'):<8}" for v in dyn_vals)
+        print(line)
+    print("=" * len(header_line))
 
 
 def show_all_linked_systems(cursor: sqlite3.Cursor) -> None:
-    """Recursively finds all root systems impacted by a resource or sub-system."""
     comp = select_component(
         cursor,
         "Select a resource or sub-system to find impacted root systems:",
@@ -275,7 +281,7 @@ def show_all_linked_systems(cursor: sqlite3.Cursor) -> None:
     if not comp:
         return
 
-    comp_id, code, name, _, _, _, _ = comp
+    comp_id, code, name = comp["id"], comp["code_name"], comp["name"]
 
     cursor.execute(
         """
@@ -318,18 +324,13 @@ def print_subtree(
     expanded_nodes: set[int],
     collapse_shared: bool = True,
 ) -> None:
-    """Recursively renders a subtree using pure ASCII/Unicode tree connectors."""
-    cursor.execute(
-        "SELECT code_name, name, component_type, risk, impact, criticality FROM component WHERE id = ?",
-        (node_id,),
-    )
-    row = cursor.fetchone()
-    if not row:
+    row_dict = fetch_component_dict(cursor, node_id)
+    if not row_dict:
         return
 
-    code, name, c_type, risk, impact, crit = row
+    c_type = row_dict["component_type"]
     connector = "└── " if is_last else "├── "
-    label = format_node_label(code, name, c_type, risk, impact, crit)
+    label = format_node_label(row_dict)
 
     already_expanded = collapse_shared and (node_id in expanded_nodes) and (c_type != "resource")
     suffix = "  <-- (already detailed above)" if already_expanded else ""
@@ -368,12 +369,11 @@ def print_subtree(
 
 def display_root_tree(
     cursor: sqlite3.Cursor,
-    root_row: tuple,
+    root_dict: dict[str, Any],
     expanded_nodes: set[int],
     collapse_shared: bool = True,
 ) -> None:
-    root_id, code, name, c_type, risk, impact, crit = root_row
-    print(f"\n{format_node_label(code, name, c_type, risk, impact, crit)}")
+    print(f"\n{format_node_label(root_dict)}")
 
     cursor.execute(
         """
@@ -383,7 +383,7 @@ def display_root_tree(
         WHERE comp.parent_id = ?
         ORDER BY c.code_name
         """,
-        (root_id,),
+        (root_dict["id"],),
     )
     children = cursor.fetchall()
     if not children:
@@ -402,7 +402,6 @@ def display_root_tree(
 
 
 def display_terminal_graph(cursor: sqlite3.Cursor) -> None:
-    """Renders either the full DAG forest or a single selected tree in the terminal."""
     mode = prompt_menu(
         "Choose terminal visualization scope:",
         [
@@ -420,39 +419,25 @@ def display_terminal_graph(cursor: sqlite3.Cursor) -> None:
         if not comp:
             return
         print("\n" + "=" * 68)
-        print(f"TREE VIEW: [{comp[1]}] {comp[2]}")
+        print(f"TREE VIEW: [{comp['code_name']}] {comp['name']}")
         print("=" * 68)
         display_root_tree(cursor, comp, expanded_nodes=set(), collapse_shared=False)
         print("\n" + "=" * 68)
         return
 
-    cursor.execute(
-        """
-        SELECT id, code_name, name, component_type, risk, impact, criticality
-        FROM component WHERE component_type = 'system' ORDER BY code_name
-        """
-    )
-    systems = cursor.fetchall()
+    def fetch_dicts(query: str) -> list[dict[str, Any]]:
+        cursor.execute(query)
+        rows = cursor.fetchall()
+        cols = [d[0] for d in cursor.description]
+        return [dict(zip(cols, r)) for r in rows]
 
-    cursor.execute(
-        """
-        SELECT id, code_name, name, component_type, risk, impact, criticality
-        FROM component
-        WHERE component_type = 'sub-system' AND id NOT IN (SELECT enfant_id FROM composition)
-        ORDER BY code_name
-        """
+    systems = fetch_dicts("SELECT * FROM component WHERE component_type = 'system' ORDER BY code_name")
+    orphan_subsystems = fetch_dicts(
+        "SELECT * FROM component WHERE component_type = 'sub-system' AND id NOT IN (SELECT enfant_id FROM composition) ORDER BY code_name"
     )
-    orphan_subsystems = cursor.fetchall()
-
-    cursor.execute(
-        """
-        SELECT id, code_name, name, component_type, risk, impact, criticality
-        FROM component
-        WHERE component_type = 'resource' AND id NOT IN (SELECT enfant_id FROM composition)
-        ORDER BY code_name
-        """
+    orphan_resources = fetch_dicts(
+        "SELECT * FROM component WHERE component_type = 'resource' AND id NOT IN (SELECT enfant_id FROM composition) ORDER BY code_name"
     )
-    orphan_resources = cursor.fetchall()
 
     if not systems and not orphan_subsystems and not orphan_resources:
         print("Database is empty.")
@@ -463,18 +448,18 @@ def display_terminal_graph(cursor: sqlite3.Cursor) -> None:
     print("=" * 68)
     expanded_nodes: set[int] = set()
 
-    for sys_row in systems:
-        display_root_tree(cursor, sys_row, expanded_nodes=expanded_nodes, collapse_shared=True)
+    for sys_dict in systems:
+        display_root_tree(cursor, sys_dict, expanded_nodes=expanded_nodes, collapse_shared=True)
 
     if orphan_subsystems:
         print("\n--- Unlinked Sub-Systems (No parent yet) ---")
-        for sub_row in orphan_subsystems:
-            display_root_tree(cursor, sub_row, expanded_nodes=expanded_nodes, collapse_shared=True)
+        for sub_dict in orphan_subsystems:
+            display_root_tree(cursor, sub_dict, expanded_nodes=expanded_nodes, collapse_shared=True)
 
     if orphan_resources:
         print("\n--- Unlinked Primary Resources ---")
-        for _, code, name, c_type, risk, impact, crit in orphan_resources:
-            print(f"  - {format_node_label(code, name, c_type, risk, impact, crit)}")
+        for res_dict in orphan_resources:
+            print(f"  - {format_node_label(res_dict)}")
 
     print("\n" + "=" * 68)
 
@@ -494,7 +479,7 @@ def main() -> None:
                 "List all primary resources required for a component",
                 "List all root systems impacted by a component",
                 "Display visual tree/graph in terminal",
-                "[MAINT] Recalculate resource criticalities",
+                "[MAINT] Recalculate derived metrics (e.g. criticality)",
                 "Exit program",
             ],
         )
@@ -512,17 +497,17 @@ def main() -> None:
                     display_terminal_graph(cursor)
         elif choice == 4:
             mode = prompt_menu(
-                "Choose criticality recalculation scope:",
+                "Choose recalculation scope:",
                 [
-                    "Only resources with missing (NULL) criticality",
-                    "All resources (overwrite with current formula)",
+                    "Only components with missing (NULL) derived metrics",
+                    "All components (overwrite with current formulas)",
                     "Cancel",
                 ],
             )
             if mode == 0:
-                update_criticality(only_missing=True)
+                update_derived_metrics(only_missing=True)
             elif mode == 1:
-                update_criticality(only_missing=False)
+                update_derived_metrics(only_missing=False)
         else:
             print("Exiting reader. Goodbye!")
             break

@@ -1,115 +1,69 @@
 import sqlite3
-from typing import Optional
-
-DB_PATH = "space_systems.db"
+from typing import Any, Optional
+from schema_config import (
+    DB_PATH,
+    COMPONENT_SCHEMA,
+    get_all_dynamic_columns,
+    compute_derived_for_type,
+)
 
 
 # =====================================================================
-# 1. DATABASE INITIALIZATION & MAINTENANCE FUNCTIONS
+# 1. DATABASE INITIALIZATION & AUTO-MIGRATION
 # =====================================================================
 
 def get_connection() -> sqlite3.Connection:
-    """Opens a SQLite connection with foreign key constraints enforced."""
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
-def compute_criticality(risk: Optional[int], impact: Optional[int]) -> Optional[int]:
-    """Centralized criticality formula for primary resources."""
-    if risk is None or impact is None:
-        return None
-    return risk * impact
-
-
 def init_db() -> None:
-    """Creates tables and safely migrates legacy schemas without data loss."""
+    """
+    Creates tables and automatically adds any new columns declared in COMPONENT_SCHEMA
+    to an existing SQLite database without data loss.
+    """
+    valid_types_sql = ", ".join(f"'{t}'" for t in COMPONENT_SCHEMA.keys())
+    dynamic_cols = get_all_dynamic_columns()
+
     with get_connection() as conn:
         cursor = conn.cursor()
+
+        # Build base + dynamic column definitions for initial creation
+        col_defs = [
+            "id INTEGER PRIMARY KEY AUTOINCREMENT",
+            "code_name TEXT UNIQUE NOT NULL",
+            "name TEXT UNIQUE COLLATE NOCASE NOT NULL",
+            f"component_type TEXT NOT NULL CHECK (component_type IN ({valid_types_sql}))",
+        ]
+        for col_name, sql_type in dynamic_cols.items():
+            col_defs.append(f"{col_name} {sql_type}")
+
+        cursor.execute(f"CREATE TABLE IF NOT EXISTS component ({', '.join(col_defs)})")
+
+        # Auto-migrate: add any new dynamic columns missing from an existing 'component' table
+        cursor.execute("PRAGMA table_info(component)")
+        existing_cols = {col[1] for col in cursor.fetchall()}
+        for col_name, sql_type in dynamic_cols.items():
+            if col_name not in existing_cols:
+                print(f"Schema migration: adding column '{col_name} {sql_type}' to 'component'...")
+                cursor.execute(f"ALTER TABLE component ADD COLUMN {col_name} {sql_type}")
+
+        # Ensure 'composition' table exists with nullable quantity (for 'u')
         cursor.execute("""
-            CREATE TABLE IF NOT EXISTS component (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                code_name TEXT UNIQUE NOT NULL,
-                name TEXT UNIQUE COLLATE NOCASE NOT NULL,
-                component_type TEXT NOT NULL CHECK (component_type IN ('resource', 'system', 'sub-system')),
-                risk INTEGER CHECK (risk IS NULL OR (risk >= 1 AND risk <= 5)),
-                impact INTEGER CHECK (impact IS NULL OR (impact >= 1 AND impact <= 5)),
-                criticality INTEGER
+            CREATE TABLE IF NOT EXISTS composition (
+                parent_id INTEGER NOT NULL REFERENCES component(id) ON DELETE CASCADE,
+                enfant_id INTEGER NOT NULL REFERENCES component(id) ON DELETE RESTRICT,
+                quantity INTEGER CHECK (quantity IS NULL OR quantity > 0),
+                PRIMARY KEY (parent_id, enfant_id),
+                CONSTRAINT no_self_reference CHECK (parent_id <> enfant_id)
             )
         """)
-
-        cursor.execute("PRAGMA table_info(component)")
-        comp_cols = [col[1] for col in cursor.fetchall()]
-        if "criticality" not in comp_cols:
-            cursor.execute("ALTER TABLE component ADD COLUMN criticality INTEGER")
-
-        cursor.execute("PRAGMA table_info(composition)")
-        composition_cols = cursor.fetchall()
-        qty_col = next((col for col in composition_cols if col[1] == "quantity"), None)
-
-        if qty_col and qty_col[3] == 1:
-            cursor.execute("ALTER TABLE composition RENAME TO composition_old")
-            cursor.execute("""
-                CREATE TABLE composition (
-                    parent_id INTEGER NOT NULL REFERENCES component(id) ON DELETE CASCADE,
-                    enfant_id INTEGER NOT NULL REFERENCES component(id) ON DELETE RESTRICT,
-                    quantity INTEGER CHECK (quantity IS NULL OR quantity > 0),
-                    PRIMARY KEY (parent_id, enfant_id),
-                    CONSTRAINT no_self_reference CHECK (parent_id <> enfant_id)
-                )
-            """)
-            cursor.execute("""
-                INSERT INTO composition (parent_id, enfant_id, quantity)
-                SELECT parent_id, enfant_id, quantity FROM composition_old
-            """)
-            cursor.execute("DROP TABLE composition_old")
-        else:
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS composition (
-                    parent_id INTEGER NOT NULL REFERENCES component(id) ON DELETE CASCADE,
-                    enfant_id INTEGER NOT NULL REFERENCES component(id) ON DELETE RESTRICT,
-                    quantity INTEGER CHECK (quantity IS NULL OR quantity > 0),
-                    PRIMARY KEY (parent_id, enfant_id),
-                    CONSTRAINT no_self_reference CHECK (parent_id <> enfant_id)
-                )
-            """)
         conn.commit()
-
-
-def update_criticality(only_missing: bool = False) -> int:
-    """
-    On-demand utility function to calculate/update the 'criticality' column
-    for resources in the database.
-
-    Args:
-        only_missing: True -> only updates resources where criticality IS NULL.
-                      False -> recalculates all resources (e.g. after a formula change).
-    Returns:
-        Number of updated records.
-    """
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        query = "SELECT id, risk, impact FROM component WHERE component_type = 'resource'"
-        if only_missing:
-            query += " AND criticality IS NULL"
-
-        cursor.execute(query)
-        resources = cursor.fetchall()
-
-        for res_id, risk, impact in resources:
-            new_crit = compute_criticality(risk, impact)
-            cursor.execute(
-                "UPDATE component SET criticality = ? WHERE id = ?",
-                (new_crit, res_id),
-            )
-        conn.commit()
-
-    print(f"Criticality updated for {len(resources)} resource(s).")
-    return len(resources)
 
 
 # =====================================================================
-# 2. CLI INPUT & DISPLAY HELPERS
+# 2. DYNAMIC CLI INPUT & DISPLAY HELPERS
 # =====================================================================
 
 def format_qty(quantity: Optional[int]) -> str:
@@ -117,7 +71,6 @@ def format_qty(quantity: Optional[int]) -> str:
 
 
 def prompt_menu(prompt_text: str, options: list[str]) -> int:
-    """Displays a numbered menu and returns the 0-based index of the chosen option."""
     print(f"\n{prompt_text}")
     for idx, option in enumerate(options, start=1):
         print(f"  [{idx}] {option}")
@@ -137,7 +90,6 @@ def prompt_unique_name(
     default: Optional[str] = None,
     exclude_id: Optional[int] = None,
 ) -> str:
-    """Loops until a non-empty, case-insensitively unique component name is entered."""
     while True:
         suffix = f" [{default}]" if default is not None else ""
         value = input(f"{prompt_text}{suffix}: ").strip()
@@ -155,10 +107,7 @@ def prompt_unique_name(
                 (value, exclude_id),
             )
         else:
-            cursor.execute(
-                "SELECT 1 FROM component WHERE LOWER(name) = LOWER(?)",
-                (value,),
-            )
+            cursor.execute("SELECT 1 FROM component WHERE LOWER(name) = LOWER(?)", (value,))
 
         if cursor.fetchone() is not None:
             print(f"Error: '{value}' already exists in the database. Choose another name.")
@@ -167,28 +116,63 @@ def prompt_unique_name(
         return value
 
 
-def prompt_int_range(
-    prompt_text: str, min_val: int, max_val: int, default: Optional[int] = None
-) -> int:
-    """Loops until an integer within [min_val, max_val] is entered."""
+def prompt_dynamic_attribute(
+    attr_name: str, meta: dict[str, Any], default: Any = None, is_edit: bool = False
+) -> Any:
+    """Prompts and validates a single attribute based on its metadata in COMPONENT_SCHEMA."""
+    label = meta.get("label", attr_name)
+    kind = meta["input_kind"]
+    default_suffix = f" [{default}]" if (is_edit and default is not None) else ""
+
     while True:
-        suffix = f" [{default}]" if default is not None else ""
-        raw = input(f"{prompt_text} ({min_val}-{max_val}){suffix}: ").strip()
-        if not raw and default is not None:
-            return default
-        try:
-            num = int(raw)
-            if min_val <= num <= max_val:
-                return num
-            print(f"Value must be between {min_val} and {max_val}.")
-        except ValueError:
-            print("Invalid input. Enter a valid integer.")
+        if kind == "int_range":
+            min_v, max_v = meta["min"], meta["max"]
+            raw = input(f"Enter {label} ({min_v}-{max_v}){default_suffix}: ").strip()
+            if not raw and is_edit:
+                return default
+            try:
+                val = int(raw)
+                if min_v <= val <= max_v:
+                    return val
+                print(f"Value must be between {min_v} and {max_v}.")
+            except ValueError:
+                print("Invalid input. Enter a valid integer.")
+
+        elif kind == "int_pos":
+            raw = input(f"Enter {label} (integer > 0){default_suffix}: ").strip()
+            if not raw and is_edit:
+                return default
+            if raw.isdigit() and int(raw) > 0:
+                return int(raw)
+            print("Invalid input. Enter an integer greater than 0.")
+
+        elif kind == "float_pos":
+            raw = input(f"Enter {label} (number > 0){default_suffix}: ").strip().replace(",", ".")
+            if not raw and is_edit:
+                return default
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+                print("Value must be strictly greater than 0.")
+            except ValueError:
+                print("Invalid input. Enter a valid number.")
+
+        elif kind == "text":
+            raw = input(f"Enter {label}{default_suffix}: ").strip()
+            if not raw and is_edit:
+                return default
+            if raw:
+                return raw
+            print("Value cannot be empty.")
+
+        else:
+            raise ValueError(f"Unsupported input_kind '{kind}' in schema_config.py")
 
 
 def prompt_quantity_or_unknown(
     prompt_text: str, default: Optional[int] = None, has_default: bool = False
 ) -> Optional[int]:
-    """Loops until a strictly positive integer (> 0) or 'u' (unknown -> None) is entered."""
     default_label = ""
     if has_default:
         default_display = str(default) if default is not None else "u"
@@ -221,14 +205,11 @@ def print_component_summary(cursor: sqlite3.Cursor, component_id: int, title: st
 
 
 # =====================================================================
-# 3. CREATE & EDIT COMPONENTS
+# 3. CREATE & EDIT COMPONENTS (SCHEMA-DRIVEN)
 # =====================================================================
 
 def generate_code_name(cursor: sqlite3.Cursor, component_type: str) -> str:
-    """Generates the next sequential code_name (R1.., S1.., SS1..)."""
-    prefix_map = {"resource": "R", "system": "S", "sub-system": "SS"}
-    prefix = prefix_map[component_type]
-
+    prefix = COMPONENT_SCHEMA[component_type]["prefix"]
     cursor.execute("SELECT code_name FROM component WHERE component_type = ?", (component_type,))
     max_num = 0
     for (code,) in cursor.fetchall():
@@ -238,8 +219,8 @@ def generate_code_name(cursor: sqlite3.Cursor, component_type: str) -> str:
 
 
 def batch_add_components() -> None:
-    """Continuously adds new components until 'Exit' is chosen."""
-    types = ["resource", "system", "sub-system"]
+    """Continuously adds components of any type configured in COMPONENT_SCHEMA."""
+    types = list(COMPONENT_SCHEMA.keys())
 
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -254,22 +235,30 @@ def batch_add_components() -> None:
             comp_type = types[choice_idx]
             name = prompt_unique_name(cursor, f"Enter {comp_type} name")
 
-            risk: Optional[int] = None
-            impact: Optional[int] = None
-            criticality: Optional[int] = None
+            # Prompt dynamically for all attributes configured for this component_type
+            attr_defs = COMPONENT_SCHEMA[comp_type].get("attributes", {})
+            attr_values: dict[str, Any] = {}
+            for attr_name, meta in attr_defs.items():
+                attr_values[attr_name] = prompt_dynamic_attribute(attr_name, meta)
 
-            if comp_type == "resource":
-                risk = prompt_int_range("Enter risk level", 1, 5)
-                impact = prompt_int_range("Enter impact level", 1, 5)
-                criticality = compute_criticality(risk, impact)
-
+            # Compute any derived metrics configured for this component_type
+            derived_values = compute_derived_for_type(comp_type, attr_values)
             code_name = generate_code_name(cursor, comp_type)
+
+            # Build parameterized INSERT dynamically
+            all_fields: dict[str, Any] = {
+                "code_name": code_name,
+                "name": name,
+                "component_type": comp_type,
+                **attr_values,
+                **derived_values,
+            }
+            cols_sql = ", ".join(all_fields.keys())
+            placeholders_sql = ", ".join("?" for _ in all_fields)
+
             cursor.execute(
-                """
-                INSERT INTO component (code_name, name, component_type, risk, impact, criticality)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (code_name, name, comp_type, risk, impact, criticality),
+                f"INSERT INTO component ({cols_sql}) VALUES ({placeholders_sql})",
+                list(all_fields.values()),
             )
             new_id = cursor.lastrowid
             conn.commit()
@@ -287,27 +276,28 @@ def batch_add_components() -> None:
 
 
 def edit_or_delete_component() -> None:
-    """Edits attributes or deletes an existing component."""
+    """Dynamically edits attributes or deletes an existing component."""
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, code_name, name, component_type, risk, impact, criticality
-            FROM component
-            ORDER BY component_type, id
-            """
-        )
-        components = cursor.fetchall()
-        if not components:
+        cursor.execute("SELECT * FROM component ORDER BY component_type, id")
+        rows = cursor.fetchall()
+        if not rows:
             print("\nDatabase is empty. Nothing to edit.")
             return
 
-        labels = [f"[{c[1]}] {c[2]} ({c[3]})" for c in components] + ["Cancel"]
+        col_names = [desc[0] for desc in cursor.description]
+        records = [dict(zip(col_names, r)) for r in rows]
+
+        labels = [f"[{r['code_name']}] {r['name']} ({r['component_type']})" for r in records] + ["Cancel"]
         idx = prompt_menu("Select a component to edit or delete:", labels)
-        if idx == len(components):
+        if idx == len(records):
             return
 
-        comp_id, code_name, current_name, comp_type, current_risk, current_impact, _ = components[idx]
+        target = records[idx]
+        comp_id = target["id"]
+        code_name = target["code_name"]
+        current_name = target["name"]
+        comp_type = target["component_type"]
 
         action = prompt_menu(
             f"Action for [{code_name}] {current_name} ({comp_type}):",
@@ -333,23 +323,25 @@ def edit_or_delete_component() -> None:
             cursor, "New name", default=current_name, exclude_id=comp_id
         )
 
-        new_risk: Optional[int] = None
-        new_impact: Optional[int] = None
-        new_crit: Optional[int] = None
+        # Prompt dynamically for all attributes configured for this component_type
+        attr_defs = COMPONENT_SCHEMA.get(comp_type, {}).get("attributes", {})
+        new_attr_values: dict[str, Any] = {}
+        for attr_name, meta in attr_defs.items():
+            new_attr_values[attr_name] = prompt_dynamic_attribute(
+                attr_name, meta, default=target.get(attr_name), is_edit=True
+            )
 
-        if comp_type == "resource":
-            new_risk = prompt_int_range("New risk level", 1, 5, default=current_risk)
-            new_impact = prompt_int_range("New impact level", 1, 5, default=current_impact)
-            new_crit = compute_criticality(new_risk, new_impact)
+        derived_values = compute_derived_for_type(comp_type, new_attr_values)
 
-        cursor.execute(
-            """
-            UPDATE component
-            SET name = ?, risk = ?, impact = ?, criticality = ?
-            WHERE id = ?
-            """,
-            (new_name, new_risk, new_impact, new_crit, comp_id),
-        )
+        update_fields: dict[str, Any] = {
+            "name": new_name,
+            **new_attr_values,
+            **derived_values,
+        }
+        set_clause = ", ".join(f"{col} = ?" for col in update_fields.keys())
+        values = list(update_fields.values()) + [comp_id]
+
+        cursor.execute(f"UPDATE component SET {set_clause} WHERE id = ?", values)
         conn.commit()
         print_component_summary(cursor, comp_id, "Component Updated")
 
@@ -359,7 +351,6 @@ def edit_or_delete_component() -> None:
 # =====================================================================
 
 def get_locked_child_type(cursor: sqlite3.Cursor, parent_id: int) -> Optional[str]:
-    """Returns the existing child type if the parent already has children, else None."""
     cursor.execute(
         """
         SELECT DISTINCT c.component_type
@@ -374,7 +365,6 @@ def get_locked_child_type(cursor: sqlite3.Cursor, parent_id: int) -> Optional[st
 
 
 def would_create_cycle(cursor: sqlite3.Cursor, parent_id: int, child_id: int) -> bool:
-    """Checks via recursive CTE if linking child_id under parent_id creates a cycle."""
     if parent_id == child_id:
         return True
     cursor.execute(
@@ -400,13 +390,12 @@ def link_children_to_parent(
     parent_code: str,
     parent_name: str,
 ) -> None:
-    """Loops to link homogeneous children to a specific parent until 'Exit' is chosen."""
     locked_type = get_locked_child_type(cursor, parent_id)
     if locked_type:
         print(f"\nNote: [{parent_code}] {parent_name} already contains '{locked_type}' items (homogeneous rule).")
         allowed_child_type = locked_type
     else:
-        type_options = ["sub-system", "resource"]
+        type_options = [t for t in COMPONENT_SCHEMA.keys() if t != "system"]
         type_idx = prompt_menu(
             f"Select the single component type that [{parent_code}] {parent_name} will contain:",
             type_options,
@@ -476,7 +465,6 @@ def link_children_to_parent(
 
 
 def interactive_link_workflow() -> None:
-    """Lets the user pick an assembly and link children to it."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -502,7 +490,6 @@ def interactive_link_workflow() -> None:
 
 
 def edit_or_delete_composition() -> None:
-    """Updates quantity (including 'u') or deletes a parent-child composition link."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -568,7 +555,7 @@ def main() -> None:
         action = prompt_menu(
             "Select a database write/edit operation:",
             [
-                "[ADD] Add new components (resources, sub-systems, systems)",
+                "[ADD] Add new components",
                 "[ADD] Link children to a system or sub-system",
                 "[EDIT] Edit or delete a component",
                 "[EDIT] Edit quantity or remove a composition link",
