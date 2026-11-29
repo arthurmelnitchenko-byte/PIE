@@ -5,11 +5,6 @@ DB_PATH = "space_systems.db"
 # =====================================================================
 # SINGLE SOURCE OF TRUTH: COMPONENT TYPES, ATTRIBUTES & DERIVED METRICS
 # =====================================================================
-# Supported input kinds:
-#   - "int_range" : integer bounded by "min" and "max"
-#   - "float_pos" : positive float (> 0)
-#   - "int_pos"   : positive integer (> 0)
-#   - "text"      : non-empty string
 
 COMPONENT_SCHEMA: dict[str, dict[str, Any]] = {
     "resource": {
@@ -33,14 +28,6 @@ COMPONENT_SCHEMA: dict[str, dict[str, Any]] = {
                 "short_label": "I",
                 "unit": "/5",
             },
-            # --- EXAMPLE: Uncomment below to add mass_kg to resources ---
-            # "mass_kg": {
-            #     "sql_type": "REAL",
-            #     "input_kind": "float_pos",
-            #     "label": "Unit mass (kg)",
-            #     "short_label": "M",
-            #     "unit": "kg",
-            # },
         },
         "derived_metrics": {
             "criticality": {
@@ -56,17 +43,27 @@ COMPONENT_SCHEMA: dict[str, dict[str, Any]] = {
     },
     "system": {
         "prefix": "S",
-        "attributes": {
-            # Add system-specific attributes here if needed (e.g., orbit_type, target_mass)
+        "attributes": {},
+        "derived_metrics": {
+            "criticality": {
+                "sql_type": "INTEGER",
+                "short_label": "C",
+                # Computed dynamically as MAX(children.criticality) during graph updates
+                "formula": lambda attrs: attrs.get("criticality"),
+            }
         },
-        "derived_metrics": {},
     },
     "sub-system": {
         "prefix": "SS",
-        "attributes": {
-            # Add sub-system-specific attributes here if needed (e.g., trl, power_w)
+        "attributes": {},
+        "derived_metrics": {
+            "criticality": {
+                "sql_type": "INTEGER",
+                "short_label": "C",
+                # Computed dynamically as MAX(children.criticality) during graph updates
+                "formula": lambda attrs: attrs.get("criticality"),
+            }
         },
-        "derived_metrics": {},
     },
 }
 
@@ -76,10 +73,6 @@ COMPONENT_SCHEMA: dict[str, dict[str, Any]] = {
 # =====================================================================
 
 def get_all_dynamic_columns() -> dict[str, str]:
-    """
-    Collects all unique attribute and derived metric column names with their SQL types
-    across all component types.
-    """
     columns: dict[str, str] = {}
     for cfg in COMPONENT_SCHEMA.values():
         for attr_name, meta in cfg.get("attributes", {}).items():
@@ -90,7 +83,6 @@ def get_all_dynamic_columns() -> dict[str, str]:
 
 
 def compute_derived_for_type(comp_type: str, attr_values: dict[str, Any]) -> dict[str, Any]:
-    """Computes all derived metrics defined for a given component_type."""
     results: dict[str, Any] = {}
     derived_defs: dict[str, dict[str, Any]] = COMPONENT_SCHEMA[comp_type].get("derived_metrics", {})
     for metric_name, meta in derived_defs.items():
@@ -100,10 +92,6 @@ def compute_derived_for_type(comp_type: str, attr_values: dict[str, Any]) -> dic
 
 
 def format_inline_attributes(comp_type: str, row_dict: dict[str, Any]) -> str:
-    """
-    Formats all configured attributes and derived metrics of a component into a compact
-    inline string for terminal trees and summaries (e.g. 'R:4/5, I:5/5, C:20').
-    """
     cfg = COMPONENT_SCHEMA.get(comp_type, {})
     parts: list[str] = []
 

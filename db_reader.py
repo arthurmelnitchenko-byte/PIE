@@ -9,7 +9,7 @@ from schema_config import (
 
 
 # =====================================================================
-# 1. CONNECTIONS & DYNAMIC DERIVED METRIC MAINTENANCE
+# 1. CONNECTIONS & FULL BOTTOM-UP CRITICALITY MAINTENANCE
 # =====================================================================
 
 def get_readonly_connection() -> sqlite3.Connection:
@@ -24,46 +24,87 @@ def get_write_connection() -> sqlite3.Connection:
     return conn
 
 
-def update_derived_metrics(only_missing: bool = False) -> int:
+def update_all_criticalities(only_missing: bool = False) -> None:
     """
-    Dynamically recalculates all derived metrics (e.g., criticality) declared in
-    COMPONENT_SCHEMA across all component types.
+    Full bottom-up maintenance of 'criticality' across the entire graph:
+      Step 1: Recomputes 'criticality' for all 'resource' nodes using schema_config.py.
+      Step 2: Iteratively propagates MAX(children.criticality) up through 'sub-system'
+              and 'system' assemblies until the entire DAG stabilizes.
     """
-    updated_count = 0
     with get_write_connection() as conn:
         cursor = conn.cursor()
 
-        for comp_type, cfg in COMPONENT_SCHEMA.items():
-            derived_defs = cfg.get("derived_metrics", {})
-            if not derived_defs:
-                continue
+        # Ensure criticality column exists
+        cursor.execute("PRAGMA table_info(component)")
+        existing_cols = {col[1] for col in cursor.fetchall()}
+        if "criticality" not in existing_cols:
+            cursor.execute("ALTER TABLE component ADD COLUMN criticality INTEGER")
 
-            # Ensure derived columns exist in DB
-            cursor.execute("PRAGMA table_info(component)")
-            existing_cols = {col[1] for col in cursor.fetchall()}
-            for metric_name, meta in derived_defs.items():
-                if metric_name not in existing_cols:
-                    cursor.execute(f"ALTER TABLE component ADD COLUMN {metric_name} {meta['sql_type']}")
+        # Step 1: Update primary resources (leaves)
+        res_query = "SELECT * FROM component WHERE component_type = 'resource'"
+        if only_missing:
+            res_query += " AND criticality IS NULL"
 
-            cursor.execute("SELECT * FROM component WHERE component_type = ?", (comp_type,))
-            rows = cursor.fetchall()
-            col_names = [desc[0] for desc in cursor.description]
+        cursor.execute(res_query)
+        rows = cursor.fetchall()
+        col_names = [desc[0] for desc in cursor.description]
 
-            for r in rows:
-                row_dict = dict(zip(col_names, r))
-                if only_missing and all(row_dict.get(m) is not None for m in derived_defs):
+        res_updated = 0
+        for r in rows:
+            row_dict = dict(zip(col_names, r))
+            derived = compute_derived_for_type("resource", row_dict)
+            cursor.execute(
+                "UPDATE component SET criticality = ? WHERE id = ?",
+                (derived.get("criticality"), row_dict["id"]),
+            )
+            res_updated += 1
+
+        # Step 2: Bottom-up fixed-point iteration for all assemblies (sub-system & system)
+        cursor.execute(
+            "SELECT id, criticality FROM component WHERE component_type IN ('sub-system', 'system')"
+        )
+        assemblies = cursor.fetchall()
+
+        changed = True
+        assemblies_updated_ids: set[int] = set()
+        while changed:
+            changed = False
+            for asm_id, current_crit in assemblies:
+                if only_missing and current_crit is not None:
                     continue
 
-                new_metrics = compute_derived_for_type(comp_type, row_dict)
-                set_clause = ", ".join(f"{m} = ?" for m in new_metrics.keys())
-                values = list(new_metrics.values()) + [row_dict["id"]]
-                cursor.execute(f"UPDATE component SET {set_clause} WHERE id = ?", values)
-                updated_count += 1
+                cursor.execute(
+                    """
+                    SELECT MAX(c.criticality)
+                    FROM composition comp
+                    JOIN component c ON comp.enfant_id = c.id
+                    WHERE comp.parent_id = ?
+                    """,
+                    (asm_id,),
+                )
+                new_crit = cursor.fetchone()[0]
+
+                if new_crit != current_crit:
+                    cursor.execute(
+                        "UPDATE component SET criticality = ? WHERE id = ?",
+                        (new_crit, asm_id),
+                    )
+                    assemblies_updated_ids.add(asm_id)
+                    changed = True
+
+            # Refresh assembly states for the next propagation level
+            if changed:
+                cursor.execute(
+                    "SELECT id, criticality FROM component WHERE component_type IN ('sub-system', 'system')"
+                )
+                assemblies = cursor.fetchall()
 
         conn.commit()
 
-    print(f"\nSuccess: Derived metrics updated for {updated_count} component(s).")
-    return updated_count
+    print(
+        f"\nSuccess: Criticality updated for {res_updated} resource(s) "
+        f"and {len(assemblies_updated_ids)} system/sub-system assembly(ies)."
+    )
 
 
 # =====================================================================
@@ -134,7 +175,7 @@ def select_component(
 
 
 # =====================================================================
-# 3. ANALYSIS QUERIES (SCHEMA-DRIVEN)
+# 3. ANALYSIS QUERIES
 # =====================================================================
 
 def show_direct_relations(cursor: sqlite3.Cursor) -> None:
@@ -191,7 +232,6 @@ def show_direct_relations(cursor: sqlite3.Cursor) -> None:
 
 
 def show_all_linked_resources(cursor: sqlite3.Cursor) -> None:
-    """Recursively aggregates all primary resources and dynamically renders all resource columns."""
     comp = select_component(
         cursor,
         "Select a system or sub-system to list all underlying resources:",
@@ -202,7 +242,6 @@ def show_all_linked_resources(cursor: sqlite3.Cursor) -> None:
 
     comp_id, code, name = comp["id"], comp["code_name"], comp["name"]
 
-    # Dynamically determine all columns configured for 'resource'
     res_cfg = COMPONENT_SCHEMA.get("resource", {})
     dynamic_cols = list(res_cfg.get("attributes", {}).keys()) + list(res_cfg.get("derived_metrics", {}).keys())
     select_dyn_sql = ", ".join(f"comp.{c}" for c in dynamic_cols)
@@ -246,7 +285,6 @@ def show_all_linked_resources(cursor: sqlite3.Cursor) -> None:
         print("  No primary resources linked yet.")
         return
 
-    # Dynamic table header
     dyn_headers = [c.capitalize() for c in dynamic_cols]
     header_line = f"{'Code':<6} | {'Resource Name':<26} | {'Total Qty':<11}"
     if dyn_headers:
@@ -292,7 +330,7 @@ def show_all_linked_systems(cursor: sqlite3.Cursor) -> None:
             FROM composition c
             JOIN ancestors a ON c.enfant_id = a.parent_id
         )
-        SELECT DISTINCT comp.code_name, comp.name
+        SELECT DISTINCT comp.code_name, comp.name, comp.criticality
         FROM ancestors a
         JOIN component comp ON a.parent_id = comp.id
         WHERE comp.component_type = 'system'
@@ -306,8 +344,9 @@ def show_all_linked_systems(cursor: sqlite3.Cursor) -> None:
     if not systems:
         print("  No root system currently uses this component.")
     else:
-        for s_code, s_name in systems:
-            print(f"  - [{s_code}] {s_name}")
+        for s_code, s_name, s_crit in systems:
+            crit_tag = f" (Max Criticality: {s_crit})" if s_crit is not None else ""
+            print(f"  - [{s_code}] {s_name}{crit_tag}")
     print("=" * 55)
 
 
@@ -479,7 +518,7 @@ def main() -> None:
                 "List all primary resources required for a component",
                 "List all root systems impacted by a component",
                 "Display visual tree/graph in terminal",
-                "[MAINT] Recalculate derived metrics (e.g. criticality)",
+                "[MAINT] Recalculate all criticalities (resources + bottom-up roll-up)",
                 "Exit program",
             ],
         )
@@ -497,17 +536,17 @@ def main() -> None:
                     display_terminal_graph(cursor)
         elif choice == 4:
             mode = prompt_menu(
-                "Choose recalculation scope:",
+                "Choose criticality recalculation scope:",
                 [
-                    "Only components with missing (NULL) derived metrics",
-                    "All components (overwrite with current formulas)",
+                    "Only nodes with missing (NULL) criticality",
+                    "All nodes (recompute resources & roll-up max criticality)",
                     "Cancel",
                 ],
             )
             if mode == 0:
-                update_derived_metrics(only_missing=True)
+                update_all_criticalities(only_missing=True)
             elif mode == 1:
-                update_derived_metrics(only_missing=False)
+                update_all_criticalities(only_missing=False)
         else:
             print("Exiting reader. Goodbye!")
             break

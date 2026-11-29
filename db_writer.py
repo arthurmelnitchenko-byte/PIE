@@ -9,7 +9,7 @@ from schema_config import (
 
 
 # =====================================================================
-# 1. DATABASE INITIALIZATION & AUTO-MIGRATION
+# 1. DATABASE INITIALIZATION & CRITICALITY ROLL-UP
 # =====================================================================
 
 def get_connection() -> sqlite3.Connection:
@@ -19,17 +19,12 @@ def get_connection() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    """
-    Creates tables and automatically adds any new columns declared in COMPONENT_SCHEMA
-    to an existing SQLite database without data loss.
-    """
     valid_types_sql = ", ".join(f"'{t}'" for t in COMPONENT_SCHEMA.keys())
     dynamic_cols = get_all_dynamic_columns()
 
     with get_connection() as conn:
         cursor = conn.cursor()
 
-        # Build base + dynamic column definitions for initial creation
         col_defs = [
             "id INTEGER PRIMARY KEY AUTOINCREMENT",
             "code_name TEXT UNIQUE NOT NULL",
@@ -41,15 +36,12 @@ def init_db() -> None:
 
         cursor.execute(f"CREATE TABLE IF NOT EXISTS component ({', '.join(col_defs)})")
 
-        # Auto-migrate: add any new dynamic columns missing from an existing 'component' table
         cursor.execute("PRAGMA table_info(component)")
         existing_cols = {col[1] for col in cursor.fetchall()}
         for col_name, sql_type in dynamic_cols.items():
             if col_name not in existing_cols:
-                print(f"Schema migration: adding column '{col_name} {sql_type}' to 'component'...")
                 cursor.execute(f"ALTER TABLE component ADD COLUMN {col_name} {sql_type}")
 
-        # Ensure 'composition' table exists with nullable quantity (for 'u')
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS composition (
                 parent_id INTEGER NOT NULL REFERENCES component(id) ON DELETE CASCADE,
@@ -60,6 +52,39 @@ def init_db() -> None:
             )
         """)
         conn.commit()
+
+
+def propagate_criticality_upwards(cursor: sqlite3.Cursor, node_id: int) -> None:
+    """
+    Recalculates criticality for 'node_id' (if it is a system/sub-system) as MAX(children.criticality),
+    then recursively propagates the update up to all ancestor assemblies.
+    """
+    cursor.execute("SELECT component_type FROM component WHERE id = ?", (node_id,))
+    row = cursor.fetchone()
+    if not row:
+        return
+
+    comp_type = row[0]
+    if comp_type in ("system", "sub-system"):
+        cursor.execute(
+            """
+            SELECT MAX(c.criticality)
+            FROM composition comp
+            JOIN component c ON comp.enfant_id = c.id
+            WHERE comp.parent_id = ?
+            """,
+            (node_id,),
+        )
+        max_crit = cursor.fetchone()[0]
+        cursor.execute(
+            "UPDATE component SET criticality = ? WHERE id = ?",
+            (max_crit, node_id),
+        )
+
+    # Propagate to all direct parents of this node
+    cursor.execute("SELECT parent_id FROM composition WHERE enfant_id = ?", (node_id,))
+    for (parent_id,) in cursor.fetchall():
+        propagate_criticality_upwards(cursor, parent_id)
 
 
 # =====================================================================
@@ -119,7 +144,6 @@ def prompt_unique_name(
 def prompt_dynamic_attribute(
     attr_name: str, meta: dict[str, Any], default: Any = None, is_edit: bool = False
 ) -> Any:
-    """Prompts and validates a single attribute based on its metadata in COMPONENT_SCHEMA."""
     label = meta.get("label", attr_name)
     kind = meta["input_kind"]
     default_suffix = f" [{default}]" if (is_edit and default is not None) else ""
@@ -190,7 +214,6 @@ def prompt_quantity_or_unknown(
 
 
 def print_component_summary(cursor: sqlite3.Cursor, component_id: int, title: str) -> None:
-    """Dynamically prints all non-null columns of a component."""
     cursor.execute("SELECT * FROM component WHERE id = ?", (component_id,))
     row = cursor.fetchone()
     if not row:
@@ -205,7 +228,7 @@ def print_component_summary(cursor: sqlite3.Cursor, component_id: int, title: st
 
 
 # =====================================================================
-# 3. CREATE & EDIT COMPONENTS (SCHEMA-DRIVEN)
+# 3. CREATE & EDIT COMPONENTS
 # =====================================================================
 
 def generate_code_name(cursor: sqlite3.Cursor, component_type: str) -> str:
@@ -219,7 +242,6 @@ def generate_code_name(cursor: sqlite3.Cursor, component_type: str) -> str:
 
 
 def batch_add_components() -> None:
-    """Continuously adds components of any type configured in COMPONENT_SCHEMA."""
     types = list(COMPONENT_SCHEMA.keys())
 
     with get_connection() as conn:
@@ -235,17 +257,14 @@ def batch_add_components() -> None:
             comp_type = types[choice_idx]
             name = prompt_unique_name(cursor, f"Enter {comp_type} name")
 
-            # Prompt dynamically for all attributes configured for this component_type
             attr_defs = COMPONENT_SCHEMA[comp_type].get("attributes", {})
             attr_values: dict[str, Any] = {}
             for attr_name, meta in attr_defs.items():
                 attr_values[attr_name] = prompt_dynamic_attribute(attr_name, meta)
 
-            # Compute any derived metrics configured for this component_type
             derived_values = compute_derived_for_type(comp_type, attr_values)
             code_name = generate_code_name(cursor, comp_type)
 
-            # Build parameterized INSERT dynamically
             all_fields: dict[str, Any] = {
                 "code_name": code_name,
                 "name": name,
@@ -276,7 +295,6 @@ def batch_add_components() -> None:
 
 
 def edit_or_delete_component() -> None:
-    """Dynamically edits attributes or deletes an existing component."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM component ORDER BY component_type, id")
@@ -323,7 +341,6 @@ def edit_or_delete_component() -> None:
             cursor, "New name", default=current_name, exclude_id=comp_id
         )
 
-        # Prompt dynamically for all attributes configured for this component_type
         attr_defs = COMPONENT_SCHEMA.get(comp_type, {}).get("attributes", {})
         new_attr_values: dict[str, Any] = {}
         for attr_name, meta in attr_defs.items():
@@ -331,23 +348,27 @@ def edit_or_delete_component() -> None:
                 attr_name, meta, default=target.get(attr_name), is_edit=True
             )
 
-        derived_values = compute_derived_for_type(comp_type, new_attr_values)
+        update_fields: dict[str, Any] = {"name": new_name, **new_attr_values}
 
-        update_fields: dict[str, Any] = {
-            "name": new_name,
-            **new_attr_values,
-            **derived_values,
-        }
+        if comp_type == "resource":
+            derived_values = compute_derived_for_type(comp_type, new_attr_values)
+            update_fields.update(derived_values)
+
         set_clause = ", ".join(f"{col} = ?" for col in update_fields.keys())
         values = list(update_fields.values()) + [comp_id]
 
         cursor.execute(f"UPDATE component SET {set_clause} WHERE id = ?", values)
+
+        # If a resource's risk/impact changed, propagate new criticality up the graph
+        if comp_type == "resource":
+            propagate_criticality_upwards(cursor, comp_id)
+
         conn.commit()
         print_component_summary(cursor, comp_id, "Component Updated")
 
 
 # =====================================================================
-# 4. CREATE & EDIT COMPOSITIONS (HIERARCHY LINKS)
+# 4. CREATE & EDIT COMPOSITIONS (WITH AUTO CRITICALITY PROPAGATION)
 # =====================================================================
 
 def get_locked_child_type(cursor: sqlite3.Cursor, parent_id: int) -> Optional[str]:
@@ -440,6 +461,8 @@ def link_children_to_parent(
             "INSERT INTO composition (parent_id, enfant_id, quantity) VALUES (?, ?, ?)",
             (parent_id, child_id, quantity),
         )
+        # Automatically recalculate parent & ancestors criticality after linking
+        propagate_criticality_upwards(cursor, parent_id)
         conn.commit()
         added_count += 1
         print(f"Linked: {format_qty(quantity)} [{child_code}] {child_name}")
@@ -455,7 +478,11 @@ def link_children_to_parent(
         (parent_id,),
     )
     children = cursor.fetchall()
+    cursor.execute("SELECT criticality FROM component WHERE id = ?", (parent_id,))
+    updated_crit = cursor.fetchone()[0]
+
     print(f"\n=== Composition Summary for [{parent_code}] {parent_name} ({added_count} added) ===")
+    print(f"Updated Max Criticality: {updated_crit if updated_crit is not None else 'N/A'}")
     if not children:
         print("  (No children linked)")
     else:
@@ -539,8 +566,10 @@ def edit_or_delete_composition() -> None:
                 "DELETE FROM composition WHERE parent_id = ? AND enfant_id = ?",
                 (parent_id, child_id),
             )
+            # Recalculate parent & ancestors criticality after removing a child
+            propagate_criticality_upwards(cursor, parent_id)
             conn.commit()
-            print(f"Removed link between [{p_code}] {p_name} and [{c_code}] {c_name}.")
+            print(f"Removed link between [{p_code}] {p_name} and [{c_code}] {c_name}. Criticality updated.")
 
 
 # =====================================================================
